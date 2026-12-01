@@ -16,6 +16,7 @@ from app.services.conservation_env import ConservationEnvService
 from app.services.ceramic_typology import CeramicTypologyService
 from app.services.daily_journal import DailyJournalService
 from app.services.survey_mapping import SurveyMappingService
+from app.services.resurvey_order import ResurveyOrderService
 from app.services.field_report import FieldReportService
 from app.services.academic_paper import AcademicPaperService
 from app.services.cooperation_team import CooperationTeamService
@@ -36,6 +37,7 @@ SERVICES: dict[str, BaseModuleService] = {
     "ceramic_typology": CeramicTypologyService(),
     "daily_journal": DailyJournalService(),
     "survey_mapping": SurveyMappingService(),
+    "resurvey_order": ResurveyOrderService(),
     "field_report": FieldReportService(),
     "academic_paper": AcademicPaperService(),
     "cooperation_team": CooperationTeamService(),

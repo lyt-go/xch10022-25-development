@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import threading
 
 from app.seed import SEED_ROWS
 
@@ -15,10 +16,14 @@ class Store:
         self.path = Path(os.environ.get("WORKBENCH_DB", "runtime/workbench.sqlite3"))
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.active = ContextVar("workbench_transaction", default=None)
-        with closing(self.connect()) as db, db:
+        # uvicorn 多线程下首批请求可能并发触发初始化，用锁保证建表只做一次。
+        self._init_lock = threading.Lock()
+        with self._init_lock, closing(self.connect()) as db, db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS modules (name TEXT PRIMARY KEY, records TEXT NOT NULL)"
             )
+            # 新版本引入的模块在旧库中不存在，用 INSERT OR IGNORE 补齐，
+            # 已存在的业务数据保持原样不被种子覆盖。
             db.executemany(
                 "INSERT OR IGNORE INTO modules VALUES (?,?)",
                 [
@@ -32,16 +37,37 @@ class Store:
 
     @contextmanager
     def edit(self, module):
-        with closing(self.connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            records = self.read(db, module)
-            token = self.active.set((db, module, records))
+        """业务写入事务。
+
+        支持嵌套与跨模块：最外层开启一次 ``BEGIN IMMEDIATE`` 并托管所有
+        被纳入事务的模块快照；内层 ``edit`` 只把新模块登记进同一事务，
+        不另开连接、不重置上下文，全部改动在最外层退出时一次提交。
+        """
+        active = self.active.get()
+        if active is not None:
+            depth, db, records = active
+            if module not in records:
+                records[module] = self.read(db, module)
+            # 嵌套期间只增加深度，绝不能 reset 上下文，
+            # 否则外层提交时会读到被重置后的空事务。
+            self.active.set((depth + 1, db, records))
             try:
                 yield
-                db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
-                )
+            finally:
+                self.active.set((depth, db, records))
+            return
+
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            records = {module: self.read(db, module)}
+            token = self.active.set((1, db, records))
+            try:
+                yield
+                for name, rows in records.items():
+                    db.execute(
+                        "UPDATE modules SET records=? WHERE name=?",
+                        (json.dumps(rows, ensure_ascii=False), name),
+                    )
             finally:
                 self.active.reset(token)
 
@@ -58,8 +84,9 @@ class Store:
     def rows(self, module):
         active = self.active.get()
         if active:
-            db, current, records = active
-            return records if module == current else self.read(db, module)
+            _depth, db, records = active
+            # 已纳入事务的模块返回可写快照，其余模块只读直读数据库。
+            return records[module] if module in records else self.read(db, module)
         with closing(self.connect()) as db:
             return self.read(db, module)
 
